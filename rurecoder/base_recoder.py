@@ -4,10 +4,15 @@ from __future__ import with_statement
 
 from .pyver import *
 import json
+import re
 
 __all__ = ['BaseRecoder']
 
-html_parser = HTMLParser.HTMLParser()
+if pyver == 2:
+    _html_unescape = HTMLParser.HTMLParser().unescape
+else:
+    import html as _html
+    _html_unescape = _html.unescape
 
 class BaseRecoder(object):
     base_dir = None
@@ -20,12 +25,13 @@ class BaseRecoder(object):
         [lambda *args, **kwargs: kwargs['text'].decode(kwargs['coding'], errors=kwargs['errors']), True, (encoded_type,)],
         [lambda *args, **kwargs: unquote_plus(kwargs['text']), False, (encoded_type,)],
         [lambda *args, **kwargs: unquote_plus(kwargs['text'].replace('=', '%')), False, (encoded_type,)],
-        [lambda *args, **kwargs: html_parser.unescape(kwargs['text']), False, (unicode_type,)],
+        [lambda *args, **kwargs: _html_unescape(kwargs['text']), False, (unicode_type,)],
     ]
 
     regular_error_classes = (
         UnicodeError,
         AttributeError,  # for py3 support
+        TypeError,  # for py3 unquote_plus on bytes
     )
 
     def __init__(self, depth=2, errors='ignore', use_plus_words=False):
@@ -48,13 +54,13 @@ class BaseRecoder(object):
 
     def _iter(self, text, depth, transform=lambda _text: _text):
         if depth <= 0:
-            raise StopIteration
+            return
         for func, coding_dependent, allowed_types in self.funcs:
             if not isinstance(text, allowed_types): continue
             for coding in (self.codings if coding_dependent else ['fake_coding']):
                 try:
                     fixed_text = func(text=text, coding=coding, errors=self.errors)
-                    new_transform = lambda _text: func(text=transform(_text), coding=coding, errors=self.errors)
+                    new_transform = lambda _text, _func=func, _transform=transform, _coding=coding: _func(text=_transform(_text), coding=_coding, errors=self.errors)
                     yield fixed_text, new_transform
                     for sub_fixed_text, sub_new_transform in self._iter(fixed_text, depth - 1, new_transform):
                         yield sub_fixed_text, sub_new_transform
@@ -85,6 +91,22 @@ class BaseRecoder(object):
                 self.last_transform = transform
         return max_text
 
+    def fix_mixed(self, unicode_text, separator_pattern=r'(\s+)'):
+        """Decode text that may contain multiple segments garbled with different encodings.
+
+        Splits the input by whitespace/delimiters, evaluates each non-whitespace
+        chunk (and adjacent chunks that share the same encoding) independently,
+        and reassembles the decoded string while preserving original separators.
+        """
+        parts = re.split(separator_pattern, unicode_text)
+        decoded_parts = []
+        for part in parts:
+            if not part or re.fullmatch(separator_pattern, part):
+                decoded_parts.append(part)
+            else:
+                decoded_parts.append(self.fix_common(part))
+        return ''.join(decoded_parts)
+
     def fix_common(self, unicode_text):
         max_weight = self._calc_weight(unicode_text.lower())
         max_text = unicode_text
@@ -98,7 +120,7 @@ class BaseRecoder(object):
                     if weight > max_weight and (not self.use_plus_words or self._contains_plus_word(fixed_text)):
                         max_weight = weight
                         max_text = unicode_text.encode(ce, errors=self.errors).decode(cd, errors=self.errors)
-                        self.last_transform = lambda text: text.encode(ce, errors=self.errors).decode(cd, errors=self.errors)
+                        self.last_transform = lambda text, _ce=ce, _cd=cd: text.encode(_ce, errors=self.errors).decode(_cd, errors=self.errors)
                 except self.regular_error_classes:
                     pass
         return max_text
